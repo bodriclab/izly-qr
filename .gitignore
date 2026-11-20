@@ -1,0 +1,42 @@
+# Build / IDE
+.gradle/
+build/
+app/build/
+**/build/
+.idea/
+*.iml
+.kotlin/
+.DS_Store
+captures/
+
+# Machine-specific
+local.properties
+
+# Binaries (published via GitHub Releases, never committed)
+*.apk
+*.apk.part*
+*.aab
+*.apks
+*.idsig
+
+# Signing keys & secrets
+*.jks
+*.keystore
+*.keystore.lock
+*.p12
+*.pem
+*.key
+keystore.properties
+signing.properties
+.env
+.env.*
+secrets.*
+
+# Izly's own website scripts (copyrighted, not ours to redistribute)
+capture/*.js
+capture/*.html
+capture/*.har
+
+# Local dev helpers (may use real credentials via env vars)
+probe_izly.py
+*.log

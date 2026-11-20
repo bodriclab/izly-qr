@@ -1,0 +1,19 @@
+-dontwarn okhttp3.internal.platform.**
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.openjsse.**
+-dontwarn com.google.errorprone.annotations.**
+-dontwarn javax.annotation.**
+-keep class com.google.crypto.tink.** { *; }
+-keep class androidx.security.crypto.** { *; }
+-keepclassmembers class * extends com.google.crypto.tink.shaded.protobuf.GeneratedMessageLite { <fields>; }
+-dontwarn com.google.api.client.**
+-dontwarn org.joda.time.**
+-keep class org.json.** { *; }
+-keep class okhttp3.** { *; }
+-dontwarn okhttp3.**
+-keepclassmembers class fr.izly.qrhelper.IzlyClient { *; }
+-keep class fr.izly.qrhelper.IzlyException { *; }
+-keep class fr.izly.qrhelper.QrResult { *; }
+-keep class fr.izly.qrhelper.BalanceResult { *; }
+-keep class fr.izly.qrhelper.IzlyAuthException { *; }

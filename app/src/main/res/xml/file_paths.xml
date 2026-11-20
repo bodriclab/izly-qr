@@ -1,0 +1,4 @@
+<paths>
+    <cache-path name="qr" path="qr/" />
+    <cache-path name="updates" path="updates/" />
+</paths>

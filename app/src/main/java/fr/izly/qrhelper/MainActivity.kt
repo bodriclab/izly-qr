@@ -1,0 +1,439 @@
+package fr.izly.qrhelper
+
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.Bundle
+import android.content.ActivityNotFoundException
+import android.provider.MediaStore
+import android.view.WindowManager
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.font.FontWeight
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.*
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE) // pas de captures dans le multitâche
+        val store = AccountStore(this)
+        val balances = BalanceStore(this)
+        setContent {
+            MaterialTheme(colorScheme = lightColorScheme(primary = Color(0xFF00897B), secondary = Color(0xFF1565C0))) {
+                App(store, balances)
+            }
+        }
+    }
+}
+
+private sealed interface QrState
+private object Idle : QrState
+private data class Loading(val account: Account) : QrState
+private data class Shown(val account: Account, val bmp: Bitmap, val bytes: ByteArray, val expiry: String) : QrState
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun App(store: AccountStore, balanceStore: BalanceStore) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var accounts by remember { mutableStateOf(store.load()) }
+    var editing by remember { mutableStateOf<Account?>(null) }
+    var adding by remember { mutableStateOf(false) }
+    var deleting by remember { mutableStateOf<Account?>(null) }
+    var state by remember { mutableStateOf<QrState>(Idle) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val snackbar = remember { SnackbarHostState() }
+
+    // ---- Balance (v1.3): cached value shown immediately, refreshed in background on resume ----
+    val balances = remember { mutableStateMapOf<String, CachedBalance>().apply { putAll(balanceStore.all(accounts.map { it.id })) } }
+    val refreshing = remember { mutableStateMapOf<String, Boolean>() }
+    val balanceErrors = remember { mutableStateMapOf<String, String>() }
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    var lastAutoRefresh by remember { mutableStateOf(0L) }
+    LaunchedEffect(Unit) { while (true) { delay(30_000); now = System.currentTimeMillis() } }
+
+    fun refreshBalance(a: Account, force: Boolean = false) {
+        if (refreshing[a.id] == true) return
+        if (!force && balanceStore.isAuthBlocked(a.id)) { balanceErrors[a.id] = "code refusé — vérifie le compte"; return }
+        refreshing[a.id] = true
+        scope.launch {
+            try {
+                val r = withContext(Dispatchers.IO) { IzlyClient().fetchBalance(a.username, a.pin) }
+                val at = System.currentTimeMillis()
+                withContext(Dispatchers.IO) { balanceStore.put(a.id, r.cents, at) }
+                balances[a.id] = CachedBalance(r.cents, at)
+                balanceErrors.remove(a.id)
+            } catch (e: IzlyAuthException) {
+                balanceStore.setAuthBlocked(a.id, true)
+                balanceErrors[a.id] = "code refusé — vérifie le compte"
+            } catch (e: Exception) {
+                balanceErrors[a.id] = "actualisation impossible"
+            } finally {
+                refreshing.remove(a.id)
+                now = System.currentTimeMillis()
+            }
+        }
+    }
+    fun refreshAll(force: Boolean = false) {
+        lastAutoRefresh = System.currentTimeMillis()
+        accounts.forEach { refreshBalance(it, force) }
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, ev ->
+            if (ev == Lifecycle.Event.ON_RESUME) {
+                now = System.currentTimeMillis()
+                // Avoid re-login storms when coming back from the share sheet / gallery.
+                if (now - lastAutoRefresh > 60_000) refreshAll()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+
+    // ---- In-app updates (v1.4): GitHub releases of bodriclab/izly-qr ----
+    val updater = remember { Updater(ctx.applicationContext) }
+    var update by remember { mutableStateOf<ReleaseInfo?>(null) }
+    var downloadProgress by remember { mutableStateOf<Float?>(null) } // null = not downloading, <0 = indeterminate
+    var menuOpen by remember { mutableStateOf(false) }
+
+    fun checkUpdates(manual: Boolean) {
+        scope.launch {
+            when (val r = withContext(Dispatchers.IO) { updater.check(manual) }) {
+                is Updater.Check.Available -> update = r.release
+                Updater.Check.UpToDate -> if (manual) snackbar.showSnackbar("Izly QR est à jour (${BuildConfig.VERSION_NAME}).")
+                Updater.Check.Failed -> if (manual) snackbar.showSnackbar("Impossible de vérifier les mises à jour.")
+            }
+        }
+    }
+    fun fallbackToBrowser(r: ReleaseInfo?) { updater.openInBrowser(r?.htmlUrl ?: Updater.RELEASES_PAGE) }
+    fun install(apk: File, r: ReleaseInfo?) {
+        try {
+            if (updater.canInstall()) { updater.pendingInstallPath = null; updater.launchInstaller(apk) }
+            else {
+                updater.pendingInstallPath = apk.absolutePath
+                try { ctx.startActivity(updater.unknownSourcesIntent()) }
+                catch (e: ActivityNotFoundException) { updater.pendingInstallPath = null; fallbackToBrowser(r) }
+            }
+        } catch (e: Exception) { updater.pendingInstallPath = null; fallbackToBrowser(r) }
+    }
+    fun startUpdate(r: ReleaseInfo) {
+        if (r.apkUrl == null) { update = null; fallbackToBrowser(r); return }
+        downloadProgress = -1f
+        scope.launch {
+            try {
+                val apk = withContext(Dispatchers.IO) { updater.download(r) { p -> scope.launch { downloadProgress = p } } }
+                update = null; downloadProgress = null
+                install(apk, r)
+            } catch (e: Exception) {
+                update = null; downloadProgress = null
+                fallbackToBrowser(r)
+            }
+        }
+    }
+    LaunchedEffect(Unit) { if (updater.shouldAutoCheck()) checkUpdates(manual = false) }
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, ev ->
+            if (ev == Lifecycle.Event.ON_RESUME) {
+                // Back from "Installer des applis inconnues": resume the pending install.
+                updater.pendingInstallPath?.let { path ->
+                    updater.pendingInstallPath = null
+                    val f = File(path)
+                    if (updater.canInstall() && f.exists()) install(f, null)
+                    else scope.launch { snackbar.showSnackbar("Autorise l'installation d'applis pour mettre à jour, ou télécharge l'APK depuis GitHub.") }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+
+    fun persist(l: List<Account>) {
+        val old = accounts.associateBy { it.id }
+        accounts = l; store.save(l)
+        val ids = l.map { it.id }.toSet()
+        old.keys.filter { it !in ids }.forEach { id -> balanceStore.remove(id); balances.remove(id); balanceErrors.remove(id) }
+        l.forEach { a ->
+            val o = old[a.id]
+            if (o == null || o.username != a.username || o.pin != a.pin) {
+                if (o != null && o.username != a.username) { balanceStore.remove(a.id); balances.remove(a.id) }
+                balanceStore.setAuthBlocked(a.id, false); balanceErrors.remove(a.id)
+                refreshBalance(a)
+            }
+        }
+    }
+    fun generate(a: Account) {
+        state = Loading(a)
+        scope.launch {
+            try {
+                val r = withContext(Dispatchers.IO) { IzlyClient().generateQr(a.username, a.pin) }
+                val bmp = BitmapFactory.decodeByteArray(r.imageBytes, 0, r.imageBytes.size)
+                    ?: throw IzlyException("Image QR invalide.")
+                val fallback = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.FRANCE).format(Date(System.currentTimeMillis() + 5 * 60_000))
+                state = Shown(a, bmp, r.imageBytes, r.expiry ?: "≈ $fallback (estimation)")
+                if (balanceStore.isAuthBlocked(a.id)) { balanceStore.setAuthBlocked(a.id, false); balanceErrors.remove(a.id) }
+            } catch (e: IzlyException) { state = Idle; error = e.message
+            } catch (e: Exception) { state = Idle; error = "Erreur inattendue : ${e.javaClass.simpleName}" }
+        }
+    }
+
+    when (val s = state) {
+        is Shown -> { QrScreen(s, onBack = { state = Idle }, onRegenerate = { generate(s.account) }); return }
+        else -> {}
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Izly QR")
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "v${BuildConfig.VERSION_NAME.removePrefix("v")}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White.copy(alpha = 0.85f)
+                        )
+                    }
+                },
+                actions = {
+                    if (accounts.isNotEmpty()) IconButton(onClick = { refreshAll(force = true) }) {
+                        Icon(Icons.Default.Refresh, "Actualiser les soldes", tint = Color.White)
+                    }
+                    Box {
+                        IconButton(onClick = { menuOpen = true }) { Icon(Icons.Default.MoreVert, "Menu", tint = Color.White) }
+                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            DropdownMenuItem(text = { Text("Vérifier les mises à jour") },
+                                leadingIcon = { Icon(Icons.Default.SystemUpdate, null) },
+                                onClick = { menuOpen = false; checkUpdates(manual = true) })
+                            DropdownMenuItem(text = { Text("Page du projet (GitHub)") },
+                                leadingIcon = { Icon(Icons.Default.Info, null) },
+                                onClick = { menuOpen = false; updater.openInBrowser("https://github.com/${Updater.REPO}") })
+                        }
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    titleContentColor = Color.White
+                )
+            )
+        },
+        floatingActionButton = { ExtendedFloatingActionButton(onClick = { adding = true }, icon = { Icon(Icons.Default.Add, null) }, text = { Text("Ajouter un compte") }) },
+        snackbarHost = { SnackbarHost(snackbar) }
+    ) { pad ->
+        if (accounts.isEmpty()) {
+            Box(Modifier.padding(pad).fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
+                Text("Aucun compte. Appuie sur « Ajouter un compte » pour enregistrer ton identifiant Izly et ton code secret.")
+            }
+        } else LazyColumn(Modifier.padding(pad).fillMaxSize(), contentPadding = PaddingValues(12.dp)) {
+            items(accounts, key = { it.id }) { a ->
+                Card(Modifier.fillMaxWidth().padding(vertical = 6.dp).clickable(enabled = state is Idle) { generate(a) }) {
+                    Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.QrCode2, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(40.dp))
+                        Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                            Text(a.label, style = MaterialTheme.typography.titleMedium)
+                            Text(a.username, style = MaterialTheme.typography.bodySmall)
+                            BalanceLine(balances[a.id], refreshing[a.id] == true, balanceErrors[a.id], now)
+                        }
+                        if ((state as? Loading)?.account?.id == a.id) CircularProgressIndicator(Modifier.size(24.dp))
+                        else {
+                            IconButton(onClick = { editing = a }) { Icon(Icons.Default.Edit, "Modifier") }
+                            IconButton(onClick = { deleting = a }) { Icon(Icons.Default.Delete, "Supprimer") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (adding || editing != null) AccountDialog(editing, onDismiss = { adding = false; editing = null }) { acc ->
+        persist(if (accounts.any { it.id == acc.id }) accounts.map { if (it.id == acc.id) acc else it } else accounts + acc)
+        adding = false; editing = null
+    }
+    deleting?.let { d ->
+        AlertDialog(onDismissRequest = { deleting = null }, title = { Text("Supprimer « ${d.label} » ?") },
+            text = { Text("Le compte et son code seront effacés de ce téléphone.") },
+            confirmButton = { TextButton(onClick = { persist(accounts.filter { it.id != d.id }); deleting = null }) { Text("Supprimer") } },
+            dismissButton = { TextButton(onClick = { deleting = null }) { Text("Annuler") } })
+    }
+    update?.let { r ->
+        UpdateDialog(r, downloadProgress,
+            onUpdate = { startUpdate(r) },
+            onLater = { update = null },
+            onIgnore = { updater.ignore(r.tag); update = null })
+    }
+    error?.let { e ->
+        AlertDialog(onDismissRequest = { error = null }, title = { Text("Impossible de générer le QR") }, text = { Text(e) },
+            confirmButton = { TextButton(onClick = { error = null }) { Text("OK") } })
+    }
+}
+
+@Composable
+private fun UpdateDialog(r: ReleaseInfo, progress: Float?, onUpdate: () -> Unit, onLater: () -> Unit, onIgnore: () -> Unit) {
+    val downloading = progress != null
+    AlertDialog(
+        onDismissRequest = { if (!downloading) onLater() },
+        title = { Text("Mise à jour disponible (${r.tag})") },
+        text = {
+            Column {
+                Text("Version installée : ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.labelMedium, color = Color.Gray)
+                Spacer(Modifier.height(8.dp))
+                Column(Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState())) {
+                    Text(Updater.changelog(r.body), style = MaterialTheme.typography.bodyMedium)
+                }
+                if (downloading) {
+                    Spacer(Modifier.height(12.dp))
+                    if (progress!! < 0f) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    else {
+                        LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                        Text("Téléchargement… ${(progress * 100).toInt()} %", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+                Text("Tes comptes enregistrés sont conservés.", style = MaterialTheme.typography.labelSmall,
+                    color = Color.Gray, modifier = Modifier.padding(top = 8.dp))
+            }
+        },
+        confirmButton = { TextButton(enabled = !downloading, onClick = onUpdate) { Text("Mettre à jour") } },
+        dismissButton = {
+            Row {
+                TextButton(enabled = !downloading, onClick = onIgnore) { Text("Ignorer cette version") }
+                TextButton(enabled = !downloading, onClick = onLater) { Text("Plus tard") }
+            }
+        })
+}
+
+@Composable
+private fun BalanceLine(b: CachedBalance?, loading: Boolean, err: String?, now: Long) {
+    Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (b != null) {
+            Text(BalanceStore.formatEuros(b.cents), style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+            Text(" · mis à jour ${BalanceStore.relative(b.fetchedAt, now)}",
+                style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+        } else {
+            Text(if (loading) "Solde : chargement…" else "Solde inconnu",
+                style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+        }
+        if (loading) {
+            Spacer(Modifier.width(6.dp))
+            CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
+        }
+    }
+    if (!loading && err != null) {
+        Text("⚠ $err", style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.error.copy(alpha = 0.75f))
+    }
+}
+
+@Composable
+private fun AccountDialog(initial: Account?, onDismiss: () -> Unit, onSave: (Account) -> Unit) {
+    var label by remember { mutableStateOf(initial?.label ?: "") }
+    var user by remember { mutableStateOf(initial?.username ?: "") }
+    var pin by remember { mutableStateOf(initial?.pin ?: "") }
+    val valid = user.isNotBlank() && pin.length == 6
+    AlertDialog(onDismissRequest = onDismiss,
+        title = { Text(if (initial == null) "Nouveau compte" else "Modifier le compte") },
+        text = {
+            Column {
+                OutlinedTextField(label, { label = it }, label = { Text("Nom (ex. Moi, Léa…)") }, singleLine = true)
+                OutlinedTextField(user, { user = it }, label = { Text("Identifiant (e-mail ou téléphone)") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email))
+                OutlinedTextField(pin, { v -> if (v.length <= 6 && v.all { it.isDigit() }) pin = v }, label = { Text("Code secret (6 chiffres)") },
+                    singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
+            }
+        },
+        confirmButton = { TextButton(enabled = valid, onClick = {
+            val l = label.ifBlank { user.trim() }
+            onSave(initial?.copy(label = l, username = user.trim(), pin = pin) ?: Account(label = l, username = user.trim(), pin = pin))
+        }) { Text("Enregistrer") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Annuler") } })
+}
+
+@Composable
+private fun QrScreen(s: Shown, onBack: () -> Unit, onRegenerate: () -> Unit) {
+    val ctx = LocalContext.current
+    BackHandler(onBack = onBack)
+    DisposableEffect(Unit) {
+        val w = (ctx as ComponentActivity).window
+        val lp = w.attributes; val old = lp.screenBrightness
+        lp.screenBrightness = 1f; w.attributes = lp
+        onDispose { lp.screenBrightness = old; w.attributes = lp }
+    }
+    Column(Modifier.fillMaxSize().background(Color.White).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+        Text(s.account.label, style = MaterialTheme.typography.headlineSmall)
+        Spacer(Modifier.height(16.dp))
+        Image(s.bmp.asImageBitmap(), "QR code Izly", Modifier.fillMaxWidth().aspectRatio(1f), filterQuality = FilterQuality.None)
+        Spacer(Modifier.height(16.dp))
+        Text("Valable jusqu'à : ${s.expiry}", style = MaterialTheme.typography.bodyMedium)
+        Text("Usage unique — génère un nouveau QR à chaque paiement.", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+        Spacer(Modifier.height(24.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { saveToGallery(ctx, s.bytes) }) { Icon(Icons.Default.Download, null); Text(" Galerie") }
+            OutlinedButton(onClick = { share(ctx, s.bytes) }) { Icon(Icons.Default.Share, null); Text(" Partager") }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = onRegenerate) { Icon(Icons.Default.Refresh, null); Text(" Nouveau QR") }
+            TextButton(onClick = onBack) { Text("Retour") }
+        }
+    }
+}
+
+private fun stamp() = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.FRANCE).format(Date())
+
+private fun saveToGallery(ctx: Context, bytes: ByteArray) {
+    try {
+        val v = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "izly_qr_${stamp()}.png")
+            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/IzlyQR")
+        }
+        val uri = ctx.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v) ?: error("insert")
+        ctx.contentResolver.openOutputStream(uri)!!.use { it.write(bytes) }
+        Toast.makeText(ctx, "QR enregistré dans Images/IzlyQR", Toast.LENGTH_SHORT).show()
+    } catch (e: Exception) { Toast.makeText(ctx, "Échec de l'enregistrement", Toast.LENGTH_SHORT).show() }
+}
+
+private fun share(ctx: Context, bytes: ByteArray) {
+    val dir = File(ctx.cacheDir, "qr").apply { mkdirs() }
+    val f = File(dir, "izly_qr.png").apply { writeBytes(bytes) }
+    val uri = FileProvider.getUriForFile(ctx, "fr.izly.qrhelper.files", f)
+    ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("image/png")
+        .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Partager le QR"))
+}
