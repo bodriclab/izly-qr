@@ -9,6 +9,7 @@ Génère en un tap le QR code de paiement Izly, pour un ou plusieurs comptes, et
 - QR de paiement généré en un tap, affiché en plein écran avec la luminosité au maximum ; enregistrement dans la galerie ou partage.
 - Solde affiché sur chaque compte : dernière valeur connue immédiatement, puis actualisation à l'ouverture (bouton ⟳ pour forcer).
 - Protection anti-blocage : si Izly refuse un code pendant une actualisation, l'appli arrête de réessayer ce compte.
+- QR pré-générés en arrière-plan à l'ouverture (au plus une fois toutes les 5 min par compte, jamais pour un compte « code refusé ») : affichage instantané au tap, régénération automatique s'il reste moins d'1 min de validité. Un QR affiché est considéré comme utilisé et n'est pas réaffiché.
 - Mises à jour intégrées (depuis la v1.4), voir plus bas.
 
 ⚠️ Les QR du site sont **à usage unique et de courte durée** (quelques minutes). Génère-le juste avant de payer.

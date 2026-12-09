@@ -5,9 +5,9 @@ android {
     defaultConfig {
         applicationId = "fr.izly.qrhelper"
         minSdk = 29; targetSdk = 34
-        versionCode = 5; versionName = "v1.4"
+        versionCode = 6; versionName = "v1.5"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
-        buildConfigField("String", "VERSION_NAME_DISPLAY", "\"v1.4\"")
+        buildConfigField("String", "VERSION_NAME_DISPLAY", "\"v1.5\"")
     }
     buildTypes { release {
         isMinifyEnabled = true

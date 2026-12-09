@@ -15,6 +15,9 @@ data class QrResult(val imageBytes: ByteArray, val expiry: String?)
 /** Balance read from the portal home page. [cents] is signed (e.g. +8,20 → 820). */
 data class BalanceResult(val cents: Long, val raw: String)
 
+/** Result of one login used for balance and/or QR (null = not requested or failed, see the error fields). */
+data class SessionResult(val balance: BalanceResult?, val qr: QrResult?, val balanceError: String?, val qrError: String?)
+
 /** Thrown when Izly rejects the identifier / code (so auto-refresh can stop retrying). */
 class IzlyAuthException(message: String) : Exception(message)
 
@@ -87,21 +90,59 @@ class IzlyClient(private val baseUrl: String = "https://mon-espace.izly.fr") {
                 if (e.message == BAD_CREDENTIALS) throw IzlyAuthException(e.message ?: BAD_CREDENTIALS)
                 throw e
             }
-            val home = exec(
-                http,
-                Request.Builder().url("$baseUrl/")
-                    .header("User-Agent", ua)
-                    .header("Referer", "$baseUrl/Home/Logon")
-                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-                    .get().build()
-            )
-            if (home.finalUrl.contains("Logon", ignoreCase = true) ||
-                home.finalUrl.contains("SessionExpired", ignoreCase = true)
-            ) throw IzlyException("Session expirée.")
-            return parseBalance(home.body) ?: throw IzlyException("Solde introuvable sur la page d'accueil.")
+            return readBalance()
         } catch (e: IOException) {
             throw IzlyException("Erreur réseau.")
         }
+    }
+
+    /** Reads the balance on the home page; the session must already be logged in. */
+    private fun readBalance(): BalanceResult {
+        val home = exec(
+            http,
+            Request.Builder().url("$baseUrl/")
+                .header("User-Agent", ua)
+                .header("Referer", "$baseUrl/Home/Logon")
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .get().build()
+        )
+        if (home.finalUrl.contains("Logon", ignoreCase = true) ||
+            home.finalUrl.contains("SessionExpired", ignoreCase = true)
+        ) throw IzlyException("Session expirée.")
+        return parseBalance(home.body) ?: throw IzlyException("Solde introuvable sur la page d'accueil.")
+    }
+
+    /**
+     * ONE login, then balance and/or QR over the same session (v1.5: fewer logins = lower lockout risk).
+     * A failure of one part does not hide the other: see [SessionResult.balanceError] / [SessionResult.qrError].
+     * @throws IzlyAuthException when Izly rejects the identifier / code
+     * @throws IzlyException when the login itself fails (network, portal error…)
+     */
+    fun fetchSession(username: String, pin: String, wantBalance: Boolean = true, wantQr: Boolean = true): SessionResult {
+        cookieStore.clear()
+        try {
+            login(username, pin)
+        } catch (e: IzlyException) {
+            if (e.message == BAD_CREDENTIALS) throw IzlyAuthException(e.message ?: BAD_CREDENTIALS)
+            throw e
+        } catch (e: IOException) {
+            throw IzlyException("Erreur réseau : vérifie ta connexion Internet.")
+        }
+        var balance: BalanceResult? = null
+        var balanceError: String? = null
+        var qr: QrResult? = null
+        var qrError: String? = null
+        if (wantBalance) {
+            try { balance = readBalance() }
+            catch (e: IzlyException) { balanceError = e.message ?: "actualisation impossible" }
+            catch (e: IOException) { balanceError = "Erreur réseau." }
+        }
+        if (wantQr) {
+            try { qr = fetchQr() }
+            catch (e: IzlyException) { qrError = e.message ?: "QR indisponible" }
+            catch (e: IOException) { qrError = "Erreur réseau." }
+        }
+        return SessionResult(balance, qr, balanceError, qrError)
     }
 
     /** Cookie names currently held for [baseUrl]'s host (never values). */

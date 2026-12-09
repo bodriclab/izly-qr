@@ -41,6 +41,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -54,9 +55,10 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE) // pas de captures dans le multitâche
         val store = AccountStore(this)
         val balances = BalanceStore(this)
+        val qrs = QrStore(this)
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(primary = Color(0xFF00897B), secondary = Color(0xFF1565C0))) {
-                App(store, balances)
+                App(store, balances, qrs)
             }
         }
     }
@@ -69,7 +71,7 @@ private data class Shown(val account: Account, val bmp: Bitmap, val bytes: ByteA
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun App(store: AccountStore, balanceStore: BalanceStore) {
+private fun App(store: AccountStore, balanceStore: BalanceStore, qrStore: QrStore) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var accounts by remember { mutableStateOf(store.load()) }
@@ -88,31 +90,64 @@ private fun App(store: AccountStore, balanceStore: BalanceStore) {
     var lastAutoRefresh by remember { mutableStateOf(0L) }
     LaunchedEffect(Unit) { while (true) { delay(30_000); now = System.currentTimeMillis() } }
 
-    fun refreshBalance(a: Account, force: Boolean = false) {
-        if (refreshing[a.id] == true) return
-        if (!force && balanceStore.isAuthBlocked(a.id)) { balanceErrors[a.id] = "code refusé — vérifie le compte"; return }
-        refreshing[a.id] = true
-        scope.launch {
+    // ---- QR cache (v1.5): QRs are pre-generated in the background, in the SAME login as the balance ----
+    val qrReady = remember { mutableStateMapOf<String, Long>().apply { putAll(qrStore.validUntilAll(accounts.map { it.id })) } }
+    val syncJobs = remember { mutableMapOf<String, Job>() } // main thread only: one session per account at a time
+
+    /** One login → balance (+ QR when [wantQr]). Returns the running job if a sync is already in flight. */
+    fun sync(a: Account, wantQr: Boolean, force: Boolean = false): Job {
+        syncJobs[a.id]?.takeIf { it.isActive }?.let { return it }
+        val job = scope.launch {
+            if (!force && balanceStore.isAuthBlocked(a.id)) { balanceErrors[a.id] = "code refusé — vérifie le compte"; return@launch }
+            refreshing[a.id] = true
+            if (wantQr) qrStore.markPrefetch(a.id)
             try {
-                val r = withContext(Dispatchers.IO) { IzlyClient().fetchBalance(a.username, a.pin) }
+                val r = withContext(Dispatchers.IO) { IzlyClient().fetchSession(a.username, a.pin, wantBalance = true, wantQr = wantQr) }
                 val at = System.currentTimeMillis()
-                withContext(Dispatchers.IO) { balanceStore.put(a.id, r.cents, at) }
-                balances[a.id] = CachedBalance(r.cents, at)
-                balanceErrors.remove(a.id)
+                val bal = r.balance
+                if (bal != null) {
+                    withContext(Dispatchers.IO) { balanceStore.put(a.id, bal.cents, at) }
+                    balances[a.id] = CachedBalance(bal.cents, at)
+                    balanceErrors.remove(a.id)
+                } else balanceErrors[a.id] = "actualisation impossible"
+                val qr = r.qr
+                if (qr != null) {
+                    val until = QrPolicy.parseValidity(qr.expiry)
+                    if (until != null) { // unparsable validity: cannot judge it later, so do not cache
+                        withContext(Dispatchers.IO) { qrStore.put(a.id, qr.imageBytes, qr.expiry.orEmpty(), until) }
+                        qrReady[a.id] = until
+                    }
+                }
             } catch (e: IzlyAuthException) {
                 balanceStore.setAuthBlocked(a.id, true)
                 balanceErrors[a.id] = "code refusé — vérifie le compte"
             } catch (e: Exception) {
-                balanceErrors[a.id] = "actualisation impossible"
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                balanceErrors[a.id] = "actualisation impossible" // silent: old balance / QR cache are kept
             } finally {
                 refreshing.remove(a.id)
                 now = System.currentTimeMillis()
             }
         }
+        syncJobs[a.id] = job
+        job.invokeOnCompletion { if (syncJobs[a.id] === job) syncJobs.remove(a.id) }
+        return job
     }
     fun refreshAll(force: Boolean = false) {
         lastAutoRefresh = System.currentTimeMillis()
-        accounts.forEach { refreshBalance(it, force) }
+        val list = accounts.toList()
+        scope.launch {
+            // Sequential, with a pause between logins (rate limit friendly).
+            for ((i, a) in list.withIndex()) {
+                if (i > 0) delay(800)
+                val t = System.currentTimeMillis()
+                val shownHere = (state as? Shown)?.account?.id == a.id // never mint a new QR under the one on screen
+                val wantQr = !shownHere && QrPolicy.shouldPrefetch(
+                    qrStore.get(a.id)?.validUntil, qrStore.lastPrefetchAt(a.id), balanceStore.isAuthBlocked(a.id), t
+                )
+                sync(a, wantQr, force).join()
+            }
+        }
     }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -188,33 +223,59 @@ private fun App(store: AccountStore, balanceStore: BalanceStore) {
         val old = accounts.associateBy { it.id }
         accounts = l; store.save(l)
         val ids = l.map { it.id }.toSet()
-        old.keys.filter { it !in ids }.forEach { id -> balanceStore.remove(id); balances.remove(id); balanceErrors.remove(id) }
+        old.keys.filter { it !in ids }.forEach { id -> balanceStore.remove(id); balances.remove(id); balanceErrors.remove(id); qrStore.remove(id); qrReady.remove(id) }
         l.forEach { a ->
             val o = old[a.id]
+            if (o != null && o != a) { qrStore.remove(a.id); qrReady.remove(a.id) }
             if (o == null || o.username != a.username || o.pin != a.pin) {
                 if (o != null && o.username != a.username) { balanceStore.remove(a.id); balances.remove(a.id) }
                 balanceStore.setAuthBlocked(a.id, false); balanceErrors.remove(a.id)
-                refreshBalance(a)
+                sync(a, wantQr = true)
             }
         }
     }
-    fun generate(a: Account) {
+    fun generate(a: Account, useCache: Boolean = true) {
         state = Loading(a)
         scope.launch {
             try {
-                val r = withContext(Dispatchers.IO) { IzlyClient().generateQr(a.username, a.pin) }
+                // A background prefetch for this account is running: wait for it instead of a 2nd login.
+                syncJobs[a.id]?.takeIf { it.isActive }?.join()
+                if (useCache) {
+                    val c = withContext(Dispatchers.IO) { qrStore.get(a.id) }
+                    if (c != null && QrPolicy.canShow(c.validUntil, System.currentTimeMillis())) {
+                        val bmp = BitmapFactory.decodeByteArray(c.bytes, 0, c.bytes.size)
+                        // Displayed = used (QRs may be single-use): consume now, so it is never shown twice.
+                        withContext(Dispatchers.IO) { qrStore.dropQr(a.id) }
+                        qrReady.remove(a.id)
+                        if (bmp != null) {
+                            state = Shown(a, bmp, c.bytes, c.rawValidity)
+                            return@launch
+                        }
+                    } else if (c != null) { withContext(Dispatchers.IO) { qrStore.dropQr(a.id) }; qrReady.remove(a.id) }
+                }
+                val sr = withContext(Dispatchers.IO) { IzlyClient().fetchSession(a.username, a.pin, wantBalance = true, wantQr = true) }
+                sr.balance?.let { b ->
+                    val at = System.currentTimeMillis()
+                    withContext(Dispatchers.IO) { balanceStore.put(a.id, b.cents, at) }
+                    balances[a.id] = CachedBalance(b.cents, at); balanceErrors.remove(a.id)
+                }
+                val r = sr.qr ?: throw IzlyException(sr.qrError ?: "Izly n'a renvoyé aucun QR code.")
                 val bmp = BitmapFactory.decodeByteArray(r.imageBytes, 0, r.imageBytes.size)
                     ?: throw IzlyException("Image QR invalide.")
                 val fallback = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.FRANCE).format(Date(System.currentTimeMillis() + 5 * 60_000))
                 state = Shown(a, bmp, r.imageBytes, r.expiry ?: "≈ $fallback (estimation)")
                 if (balanceStore.isAuthBlocked(a.id)) { balanceStore.setAuthBlocked(a.id, false); balanceErrors.remove(a.id) }
+            } catch (e: IzlyAuthException) {
+                balanceStore.setAuthBlocked(a.id, true); balanceErrors[a.id] = "code refusé — vérifie le compte"
+                state = Idle; error = e.message
             } catch (e: IzlyException) { state = Idle; error = e.message
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e
             } catch (e: Exception) { state = Idle; error = "Erreur inattendue : ${e.javaClass.simpleName}" }
         }
     }
 
     when (val s = state) {
-        is Shown -> { QrScreen(s, onBack = { state = Idle }, onRegenerate = { generate(s.account) }); return }
+        is Shown -> { QrScreen(s, onBack = { state = Idle }, onRegenerate = { generate(s.account, useCache = false) }); return }
         else -> {}
     }
 
@@ -270,6 +331,7 @@ private fun App(store: AccountStore, balanceStore: BalanceStore) {
                             Text(a.label, style = MaterialTheme.typography.titleMedium)
                             Text(a.username, style = MaterialTheme.typography.bodySmall)
                             BalanceLine(balances[a.id], refreshing[a.id] == true, balanceErrors[a.id], now)
+                            qrReady[a.id]?.takeIf { it - now > QrPolicy.MIN_SHOW_MS }?.let { QrReadyLine(it) }
                         }
                         if ((state as? Loading)?.account?.id == a.id) CircularProgressIndicator(Modifier.size(24.dp))
                         else {
@@ -336,6 +398,12 @@ private fun UpdateDialog(r: ReleaseInfo, progress: Float?, onUpdate: () -> Unit,
                 TextButton(enabled = !downloading, onClick = onLater) { Text("Plus tard") }
             }
         })
+}
+
+@Composable
+private fun QrReadyLine(validUntil: Long) {
+    Text("QR prêt · valable jusqu'à ${SimpleDateFormat("HH:mm", Locale.FRANCE).format(Date(validUntil))}",
+        style = MaterialTheme.typography.labelSmall, color = Color.Gray, modifier = Modifier.padding(top = 2.dp))
 }
 
 @Composable
