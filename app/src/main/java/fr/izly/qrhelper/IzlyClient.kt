@@ -8,7 +8,7 @@ import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
-class IzlyException(message: String) : Exception(message)
+open class IzlyException(message: String) : Exception(message)
 
 data class QrResult(val imageBytes: ByteArray, val expiry: String?)
 
@@ -65,6 +65,7 @@ class IzlyClient(private val baseUrl: String = "https://mon-espace.izly.fr") {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
+    @Synchronized
     fun generateQr(username: String, pin: String): QrResult {
         cookieStore.clear()
         try {
@@ -81,6 +82,7 @@ class IzlyClient(private val baseUrl: String = "https://mon-espace.izly.fr") {
      * Log in and read the balance shown on the portal home page (Accueil, GET /).
      * Source: element id="balance" (e.g. "+8,20 €"), same as jeromecst/izly and Izliw.
      */
+    @Synchronized
     fun fetchBalance(username: String, pin: String): BalanceResult {
         cookieStore.clear()
         try {
@@ -118,6 +120,7 @@ class IzlyClient(private val baseUrl: String = "https://mon-espace.izly.fr") {
      * @throws IzlyAuthException when Izly rejects the identifier / code
      * @throws IzlyException when the login itself fails (network, portal error…)
      */
+    @Synchronized
     fun fetchSession(username: String, pin: String, wantBalance: Boolean = true, wantQr: Boolean = true): SessionResult {
         cookieStore.clear()
         try {
@@ -149,7 +152,11 @@ class IzlyClient(private val baseUrl: String = "https://mon-espace.izly.fr") {
     internal fun cookieNames(): List<String> =
         cookieStore.values.flatten().map { it.name }.distinct().sorted()
 
+    /** Epoch ms of the last successful login on this instance (0 = none). Lets history reuse a fresh session. */
+    @Volatile internal var loginAt = 0L
+
     internal fun login(username: String, pin: String) {
+        loginAt = 0L
         val page = exec(http, Request.Builder().url("$baseUrl/Home/Logon").header("User-Agent", ua).get().build())
         val token = extractToken(page.body)
             ?: throw IzlyException("Page de connexion Izly inattendue (jeton CSRF introuvable).")
@@ -192,7 +199,73 @@ class IzlyClient(private val baseUrl: String = "https://mon-espace.izly.fr") {
             if (!hasAspxAuth()) {
                 throw IzlyException("Connexion refusée (cookie de session manquant). Réessaie.")
             }
+            loginAt = System.currentTimeMillis()
         }
+    }
+
+    /** True when a logged-in session made less than [SESSION_REUSE_MS] ago can be reused. */
+    internal fun hasFreshSession(now: Long = System.currentTimeMillis()): Boolean =
+        isSessionFresh(loginAt, now) && hasAspxAuth()
+
+    /**
+     * Recent operations (payments + top-ups) and the current balance. Called only when the user opens the history.
+     * Reuses the logged-in session of a QR / balance sync made moments ago; if the portal says the session is gone
+     * it logs in once more and retries. Wrong credentials → [IzlyAuthException].
+     */
+    @Synchronized
+    fun fetchHistory(username: String, pin: String, limit: Int = HistoryParser.MAX_ITEMS): HistoryResult {
+        val reused = hasFreshSession()
+        try {
+            if (!reused) loginForHistory(username, pin)
+            return try {
+                readHistory(limit)
+            } catch (e: IzlyException) {
+                if (reused && e.message?.contains("expir", ignoreCase = true) == true) {
+                    loginForHistory(username, pin)
+                    readHistory(limit)
+                } else throw e
+            }
+        } catch (e: IOException) {
+            throw IzlyException("Erreur réseau.")
+        }
+    }
+
+    private fun loginForHistory(username: String, pin: String) {
+        cookieStore.clear()
+        try {
+            login(username, pin)
+        } catch (e: IzlyException) {
+            if (e.message == BAD_CREDENTIALS) throw IzlyAuthException(e.message ?: BAD_CREDENTIALS)
+            throw e
+        }
+    }
+
+    private fun readHistory(limit: Int): HistoryResult {
+        fun load(path: String, kind: TxKind): Result<List<Transaction>> = try {
+            val r = exec(
+                http,
+                Request.Builder().url("$baseUrl$path")
+                    .header("User-Agent", ua)
+                    .header("X-Requested-With", "XMLHttpRequest")
+                    .header("Referer", "$baseUrl/")
+                    .header("Accept", "text/html, */*; q=0.01")
+                    .get().build()
+            )
+            if (r.finalUrl.contains("Logon", ignoreCase = true) || r.finalUrl.contains("SessionExpired", ignoreCase = true)) {
+                throw IzlyException("Session expirée.")
+            }
+            Result.success(HistoryParser.parse(r.body, kind))
+        } catch (e: IzlyException) { Result.failure(e)
+        } catch (e: IOException) { Result.failure(IzlyException("Erreur réseau.")) }
+
+        val payments = load("/Home/GetPayments", TxKind.PAYMENT)
+        // A gone session must surface now so that the caller can log in again.
+        payments.exceptionOrNull()?.let { if (it.message?.contains("expir", ignoreCase = true) == true) throw it }
+        val topups = load("/Home/GetTopups", TxKind.TOPUP)
+        if (payments.isFailure && topups.isFailure) throw (payments.exceptionOrNull() ?: IzlyException("Historique indisponible."))
+        val balance = try { readBalance() } catch (_: IzlyException) { null } catch (_: IOException) { null }
+        val items = HistoryParser.merge(listOf(payments.getOrDefault(emptyList()), topups.getOrDefault(emptyList())), limit)
+        return HistoryResult(balance, items, partial = payments.isFailure || topups.isFailure)
     }
 
     internal fun fetchQr(): QrResult {
@@ -301,6 +374,12 @@ class IzlyClient(private val baseUrl: String = "https://mon-espace.izly.fr") {
 
     companion object {
         private const val TAG = "IzlyClient"
+        /** A session logged in less than this long ago is reused for the history (avoids a second login). */
+        const val SESSION_REUSE_MS = 5 * 60_000L
+
+        fun isSessionFresh(loginAt: Long, now: Long, maxAgeMs: Long = SESSION_REUSE_MS): Boolean =
+            loginAt > 0L && now >= loginAt && now - loginAt < maxAgeMs
+
         const val BAD_CREDENTIALS = "Identifiant ou code secret incorrect."
 
         private val amountRe = Regex("""([+\-−]?)\s*(\d{1,3}(?:[\s\u00A0\u202F.]\d{3})+(?!\d)|\d+)(?:[,.](\d{1,2}))?""")

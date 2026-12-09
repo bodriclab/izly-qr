@@ -56,9 +56,10 @@ class MainActivity : ComponentActivity() {
         val store = AccountStore(this)
         val balances = BalanceStore(this)
         val qrs = QrStore(this)
+        val hist = HistoryStore(this)
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(primary = Color(0xFF00897B), secondary = Color(0xFF1565C0))) {
-                App(store, balances, qrs)
+                App(store, balances, qrs, hist)
             }
         }
     }
@@ -71,7 +72,7 @@ private data class Shown(val account: Account, val bmp: Bitmap, val bytes: ByteA
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun App(store: AccountStore, balanceStore: BalanceStore, qrStore: QrStore) {
+private fun App(store: AccountStore, balanceStore: BalanceStore, qrStore: QrStore, historyStore: HistoryStore) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var accounts by remember { mutableStateOf(store.load()) }
@@ -92,6 +93,9 @@ private fun App(store: AccountStore, balanceStore: BalanceStore, qrStore: QrStor
 
     // ---- QR cache (v1.5): QRs are pre-generated in the background, in the SAME login as the balance ----
     val qrReady = remember { mutableStateMapOf<String, Long>().apply { putAll(qrStore.validUntilAll(accounts.map { it.id })) } }
+    // One IzlyClient per account: the logged-in session of a QR / balance sync is reused by the history screen.
+    val clients = remember { mutableMapOf<String, IzlyClient>() }
+    fun clientFor(id: String): IzlyClient = clients.getOrPut(id) { IzlyClient() }
     val syncJobs = remember { mutableMapOf<String, Job>() } // main thread only: one session per account at a time
 
     /** One login → balance (+ QR when [wantQr]). Returns the running job if a sync is already in flight. */
@@ -102,7 +106,7 @@ private fun App(store: AccountStore, balanceStore: BalanceStore, qrStore: QrStor
             refreshing[a.id] = true
             if (wantQr) qrStore.markPrefetch(a.id)
             try {
-                val r = withContext(Dispatchers.IO) { IzlyClient().fetchSession(a.username, a.pin, wantBalance = true, wantQr = wantQr) }
+                val r = withContext(Dispatchers.IO) { clientFor(a.id).fetchSession(a.username, a.pin, wantBalance = true, wantQr = wantQr) }
                 val at = System.currentTimeMillis()
                 val bal = r.balance
                 if (bal != null) {
@@ -223,10 +227,10 @@ private fun App(store: AccountStore, balanceStore: BalanceStore, qrStore: QrStor
         val old = accounts.associateBy { it.id }
         accounts = l; store.save(l)
         val ids = l.map { it.id }.toSet()
-        old.keys.filter { it !in ids }.forEach { id -> balanceStore.remove(id); balances.remove(id); balanceErrors.remove(id); qrStore.remove(id); qrReady.remove(id) }
+        old.keys.filter { it !in ids }.forEach { id -> balanceStore.remove(id); balances.remove(id); balanceErrors.remove(id); qrStore.remove(id); qrReady.remove(id); historyStore.remove(id); clients.remove(id) }
         l.forEach { a ->
             val o = old[a.id]
-            if (o != null && o != a) { qrStore.remove(a.id); qrReady.remove(a.id) }
+            if (o != null && o != a) { qrStore.remove(a.id); qrReady.remove(a.id); historyStore.remove(a.id); clients.remove(a.id) }
             if (o == null || o.username != a.username || o.pin != a.pin) {
                 if (o != null && o.username != a.username) { balanceStore.remove(a.id); balances.remove(a.id) }
                 balanceStore.setAuthBlocked(a.id, false); balanceErrors.remove(a.id)
@@ -234,6 +238,42 @@ private fun App(store: AccountStore, balanceStore: BalanceStore, qrStore: QrStor
             }
         }
     }
+    // ---- History (v1.7): fetched only when the user opens it, never in background prefetch ----
+    var historyFor by remember { mutableStateOf<Account?>(null) }
+    var historyUi by remember { mutableStateOf(HistoryUi()) }
+    fun openHistory(a: Account) {
+        val c = historyStore.get(a.id)
+        historyFor = a
+        historyUi = HistoryUi(items = c?.items, at = c?.fetchedAt, loading = true, balance = balances[a.id])
+        scope.launch {
+            fun apply(u: (HistoryUi) -> HistoryUi) { if (historyFor?.id == a.id) historyUi = u(historyUi) }
+            try {
+                if (balanceStore.isAuthBlocked(a.id)) { // never retry a refused code (lockout risk)
+                    apply { it.copy(loading = false, error = "code refusé — vérifie le compte") }
+                    return@launch
+                }
+                syncJobs[a.id]?.takeIf { it.isActive }?.join() // reuse the session of a running QR / balance sync
+                val r = withContext(Dispatchers.IO) { clientFor(a.id).fetchHistory(a.username, a.pin) }
+                val at = System.currentTimeMillis()
+                r.balance?.let { b ->
+                    withContext(Dispatchers.IO) { balanceStore.put(a.id, b.cents, at) }
+                    balances[a.id] = CachedBalance(b.cents, at); balanceErrors.remove(a.id)
+                }
+                // A partial answer must not overwrite a complete cache.
+                if (!r.partial || historyStore.get(a.id) == null) withContext(Dispatchers.IO) { historyStore.put(a.id, r.items, at) }
+                apply { it.copy(items = r.items, at = at, loading = false, error = null, partial = r.partial, balance = balances[a.id]) }
+            } catch (e: IzlyAuthException) {
+                balanceStore.setAuthBlocked(a.id, true); balanceErrors[a.id] = "code refusé — vérifie le compte"
+                apply { it.copy(loading = false, error = "code refusé — vérifie le compte") }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e
+            } catch (e: Exception) {
+                apply { it.copy(loading = false, error = "Historique indisponible pour le moment") }
+            } finally {
+                now = System.currentTimeMillis()
+            }
+        }
+    }
+
     fun generate(a: Account, useCache: Boolean = true) {
         state = Loading(a)
         scope.launch {
@@ -251,7 +291,7 @@ private fun App(store: AccountStore, balanceStore: BalanceStore, qrStore: QrStor
                         }
                     } else if (c != null) { withContext(Dispatchers.IO) { qrStore.dropQr(a.id) }; qrReady.remove(a.id) } // expired / < 60 s
                 }
-                val sr = withContext(Dispatchers.IO) { IzlyClient().fetchSession(a.username, a.pin, wantBalance = true, wantQr = true) }
+                val sr = withContext(Dispatchers.IO) { clientFor(a.id).fetchSession(a.username, a.pin, wantBalance = true, wantQr = true) }
                 sr.balance?.let { b ->
                     val at = System.currentTimeMillis()
                     withContext(Dispatchers.IO) { balanceStore.put(a.id, b.cents, at) }
@@ -276,6 +316,10 @@ private fun App(store: AccountStore, balanceStore: BalanceStore, qrStore: QrStor
         }
     }
 
+    historyFor?.let { h ->
+        HistoryScreen(h, historyUi, now, onBack = { historyFor = null }, onRefresh = { if (!historyUi.loading) openHistory(h) })
+        return
+    }
     when (val s = state) {
         is Shown -> { QrScreen(s, onBack = { state = Idle }, onRegenerate = { generate(s.account, useCache = false) }); return }
         else -> {}
@@ -337,6 +381,7 @@ private fun App(store: AccountStore, balanceStore: BalanceStore, qrStore: QrStor
                         }
                         if ((state as? Loading)?.account?.id == a.id) CircularProgressIndicator(Modifier.size(24.dp))
                         else {
+                            IconButton(onClick = { openHistory(a) }) { Icon(Icons.Default.History, "Historique") }
                             IconButton(onClick = { editing = a }) { Icon(Icons.Default.Edit, "Modifier") }
                             IconButton(onClick = { deleting = a }) { Icon(Icons.Default.Delete, "Supprimer") }
                         }
@@ -400,6 +445,87 @@ private fun UpdateDialog(r: ReleaseInfo, progress: Float?, onUpdate: () -> Unit,
                 TextButton(enabled = !downloading, onClick = onLater) { Text("Plus tard") }
             }
         })
+}
+
+private data class HistoryUi(
+    val items: List<Transaction>? = null, val at: Long? = null, val loading: Boolean = false,
+    val error: String? = null, val partial: Boolean = false, val balance: CachedBalance? = null
+)
+
+private val txFormat = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.FRANCE).apply { timeZone = QrPolicy.PARIS }
+private val RedPay = Color(0xFFC62828)
+private val GreenTopUp = Color(0xFF2E7D32)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HistoryScreen(a: Account, ui: HistoryUi, now: Long, onBack: () -> Unit, onRefresh: () -> Unit) {
+    BackHandler(onBack = onBack)
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Historique · ${a.label}") },
+                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Retour", tint = Color.White) } },
+                actions = { IconButton(onClick = onRefresh, enabled = !ui.loading) { Icon(Icons.Default.Refresh, "Actualiser", tint = Color.White) } },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    titleContentColor = Color.White
+                )
+            )
+        }
+    ) { pad ->
+        LazyColumn(Modifier.padding(pad).fillMaxSize(), contentPadding = PaddingValues(16.dp)) {
+            item {
+                Text("Solde actuel", style = MaterialTheme.typography.labelMedium, color = Color.Gray)
+                Text(ui.balance?.let { BalanceStore.formatEuros(it.cents) } ?: "—",
+                    style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary)
+                Row(Modifier.padding(top = 4.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        when {
+                            ui.loading && ui.at != null -> "Mis à jour ${BalanceStore.relative(ui.at, now)} · actualisation…"
+                            ui.loading -> "Chargement…"
+                            ui.at != null -> "Mis à jour ${BalanceStore.relative(ui.at, now)}"
+                            else -> ""
+                        },
+                        style = MaterialTheme.typography.labelSmall, color = Color.Gray
+                    )
+                    if (ui.loading) {
+                        Spacer(Modifier.width(6.dp))
+                        CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
+                    }
+                }
+                if (!ui.loading && ui.error != null) {
+                    Text(
+                        if (ui.error.startsWith("code refusé")) "Code refusé — vérifie le compte." else ui.error,
+                        color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium
+                    )
+                    if (ui.items != null) Text("Dernier historique connu ci-dessous.", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+                    if (!ui.error.startsWith("code refusé")) TextButton(onClick = onRefresh) { Text("Réessayer") }
+                }
+                if (!ui.loading && ui.error == null && ui.partial) {
+                    Text("Historique partiel (une des listes n'a pas pu être lue).", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+                }
+                if (!ui.loading && ui.error == null && ui.items != null && ui.items.isEmpty()) {
+                    Text("Aucune opération récente.", style = MaterialTheme.typography.bodyMedium)
+                }
+                HorizontalDivider()
+            }
+            items(ui.items.orEmpty()) { t ->
+                Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(t.label, style = MaterialTheme.typography.bodyLarge)
+                        val failed = t.status != null && !t.status.contains("succ", ignoreCase = true)
+                        Text(txFormat.format(Date(t.at)) + if (failed) " · ${t.status}" else "",
+                            style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+                    }
+                    Text((if (t.cents > 0) "+" else "") + BalanceStore.formatEuros(t.cents),
+                        style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
+                        color = if (t.cents < 0) RedPay else GreenTopUp)
+                }
+                HorizontalDivider(color = Color.LightGray.copy(alpha = 0.5f))
+            }
+        }
+    }
 }
 
 @Composable

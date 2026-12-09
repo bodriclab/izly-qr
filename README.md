@@ -10,6 +10,7 @@ Génère en un tap le QR code de paiement Izly, pour un ou plusieurs comptes, et
 - Solde affiché sur chaque compte : dernière valeur connue immédiatement, puis actualisation à l'ouverture (bouton ⟳ pour forcer).
 - Protection anti-blocage : si Izly refuse un code pendant une actualisation, l'appli arrête de réessayer ce compte.
 - QR pré-générés en arrière-plan à l'ouverture (au plus une fois toutes les 5 min par compte, jamais pour un compte « code refusé ») : affichage instantané au tap, régénération automatique s'il reste moins d'1 min de validité. Un QR déjà généré est conservé et réaffiché à chaque tap tant qu'il reste valable plus d'une minute (v1.6).
+- Historique des dernières opérations par compte (v1.7) : bouton horloge sur la carte ; paiements en rouge, rechargements en vert, solde en haut ; dernier historique affiché tout de suite puis actualisé. Chargé uniquement à l'ouverture de l'écran (jamais en arrière-plan).
 - Mises à jour intégrées (depuis la v1.4), voir plus bas.
 
 ⚠️ Les QR du site sont **à usage unique et de courte durée** (quelques minutes). Génère-le juste avant de payer.
@@ -57,3 +58,20 @@ APK : `app/build/outputs/apk/release/app-release.apk` (minifié avec R8, signé 
 
 ## Licence
 [MIT](LICENSE) © bodriclab
+
+## Historique : source des données et fiabilité
+
+Le portail web n'expose pas d'API JSON documentée ; deux clients open source indépendants
+([Izliw](https://github.com/ecnivtwelve/Izliw) en TypeScript, `izlyclient` en Dart) lisent des fragments HTML :
+
+- `GET /Home/GetPayments` (requête XHR) : paiements ;
+- `GET /Home/GetTopups` : rechargements.
+
+Chaque opération est un `<li class="list-group-item">` avec `.operation-type` (libellé), `.oeration-date`
+(faute d'orthographe côté portail, format `dd/MM/yyyy HH:mm`), `.operation-amount` (ex. `-3,30 €`) et un `.badge` (statut, ex. « Succès »).
+Le signe vient de la liste (paiement = négatif, rechargement = positif ; un `+` explicite dans la liste des paiements = remboursement).
+Aucune pagination connue : on garde les 50 opérations les plus récentes.
+
+**Fiabilité : moyenne.** Les points d'accès et les noms de classes sont confirmés par deux sources, mais n'ont pas été vérifiés
+en direct (pas d'identifiants de test). L'analyseur a donc des solutions de repli (autres noms de classes, tableaux HTML, balayage du texte,
+JSON) ; si rien n'est lisible, l'écran affiche « Historique indisponible pour le moment » sans toucher aux fonctions QR.
