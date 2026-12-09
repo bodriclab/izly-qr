@@ -124,4 +124,21 @@ class QrPolicyTest {
         } catch (_: IzlyAuthException) {}
         s.shutdown()
     }
+    // v1.6: showing a QR no longer consumes it, so repeated taps keep deciding "show" while > 60 s remain.
+    @Test fun sameQrIsReusableOnRepeatedTapsUntilUnderOneMinute() {
+        val until = 100_000_000L
+        for (elapsed in listOf(0L, 30_000L, 3 * min)) {
+            assertTrue(QrPolicy.canShow(until, until - 10 * min + elapsed))
+        }
+        assertTrue(QrPolicy.canShow(until, until - min - 1))
+        assertFalse(QrPolicy.canShow(until, until - min))     // exactly 60 s left → regenerate
+        assertFalse(QrPolicy.canShow(until, until + 1))       // expired → regenerate
+    }
+
+    // Prefetch still refreshes only when the reusable QR has <= 2 min left.
+    @Test fun prefetchKeepsReusableQrWhileOverTwoMinutesLeft() {
+        val now = 10_000_000L
+        assertFalse(QrPolicy.shouldPrefetch(now + 5 * min, null, false, now))
+        assertTrue(QrPolicy.shouldPrefetch(now + 90_000L, null, false, now))
+    }
 }

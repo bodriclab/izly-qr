@@ -244,14 +244,12 @@ private fun App(store: AccountStore, balanceStore: BalanceStore, qrStore: QrStor
                     val c = withContext(Dispatchers.IO) { qrStore.get(a.id) }
                     if (c != null && QrPolicy.canShow(c.validUntil, System.currentTimeMillis())) {
                         val bmp = BitmapFactory.decodeByteArray(c.bytes, 0, c.bytes.size)
-                        // Displayed = used (QRs may be single-use): consume now, so it is never shown twice.
-                        withContext(Dispatchers.IO) { qrStore.dropQr(a.id) }
-                        qrReady.remove(a.id)
+                        // v1.6: displayed QRs stay in the cache and are reused while they keep > 60 s of validity.
                         if (bmp != null) {
                             state = Shown(a, bmp, c.bytes, c.rawValidity)
                             return@launch
                         }
-                    } else if (c != null) { withContext(Dispatchers.IO) { qrStore.dropQr(a.id) }; qrReady.remove(a.id) }
+                    } else if (c != null) { withContext(Dispatchers.IO) { qrStore.dropQr(a.id) }; qrReady.remove(a.id) } // expired / < 60 s
                 }
                 val sr = withContext(Dispatchers.IO) { IzlyClient().fetchSession(a.username, a.pin, wantBalance = true, wantQr = true) }
                 sr.balance?.let { b ->
@@ -264,6 +262,10 @@ private fun App(store: AccountStore, balanceStore: BalanceStore, qrStore: QrStor
                     ?: throw IzlyException("Image QR invalide.")
                 val fallback = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.FRANCE).format(Date(System.currentTimeMillis() + 5 * 60_000))
                 state = Shown(a, bmp, r.imageBytes, r.expiry ?: "≈ $fallback (estimation)")
+                // v1.6: a QR generated on tap is cached too (only if its validity could be parsed).
+                val until = QrPolicy.parseValidity(r.expiry)
+                withContext(Dispatchers.IO) { if (until != null) qrStore.put(a.id, r.imageBytes, r.expiry.orEmpty(), until) else qrStore.dropQr(a.id) }
+                if (until != null) qrReady[a.id] = until else qrReady.remove(a.id)
                 if (balanceStore.isAuthBlocked(a.id)) { balanceStore.setAuthBlocked(a.id, false); balanceErrors.remove(a.id) }
             } catch (e: IzlyAuthException) {
                 balanceStore.setAuthBlocked(a.id, true); balanceErrors[a.id] = "code refusé — vérifie le compte"
