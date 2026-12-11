@@ -11,6 +11,7 @@ Génère en un tap le QR code de paiement Izly, pour un ou plusieurs comptes, et
 - Protection anti-blocage : si Izly refuse un code pendant une actualisation, l'appli arrête de réessayer ce compte.
 - QR pré-générés en arrière-plan à l'ouverture (au plus une fois toutes les 5 min par compte, jamais pour un compte « code refusé ») : affichage instantané au tap, régénération automatique s'il reste moins d'1 min de validité. Un QR déjà généré est conservé et réaffiché à chaque tap tant qu'il reste valable plus d'une minute (v1.6).
 - Historique des dernières opérations par compte (v1.7) : bouton horloge sur la carte ; paiements en rouge, rechargements en vert, solde en haut ; dernier historique affiché tout de suite puis actualisé. Chargé uniquement à l'ouverture de l'écran (jamais en arrière-plan).
+- Recharger par carte bancaire (v1.8) : bouton carte sur chaque compte (et dans l'historique). L'appli ouvre la page de rechargement officielle d'Izly dans une fenêtre intégrée, déjà connectée ; tu choisis le montant et paies sur le site d'Izly (y compris la validation 3-D Secure de ta banque). L'appli ne lit, ne remplit et ne conserve aucune donnée bancaire (pas de script injecté, https uniquement). À la fermeture, le solde du compte est actualisé et les cookies de la fenêtre sont effacés. Modifier / Supprimer sont passés dans le menu ⋮ de la carte.
 - Mises à jour intégrées (depuis la v1.4), voir plus bas.
 
 ⚠️ Les QR du site sont **à usage unique et de courte durée** (quelques minutes). Génère-le juste avant de payer.
@@ -75,3 +76,13 @@ Aucune pagination connue : on garde les 50 opérations les plus récentes.
 **Fiabilité : moyenne.** Les points d'accès et les noms de classes sont confirmés par deux sources, mais n'ont pas été vérifiés
 en direct (pas d'identifiants de test). L'analyseur a donc des solutions de repli (autres noms de classes, tableaux HTML, balayage du texte,
 JSON) ; si rien n'est lisible, l'écran affiche « Historique indisponible pour le moment » sans toucher aux fonctions QR.
+
+## Recharger : page utilisée et fiabilité
+
+La fenêtre ouvre `https://mon-espace.izly.fr/Home/Recharge` (« Recharger mon compte »), l'adresse lue par le client open source
+Dart `izlyclient` (liste des cartes bancaires, puis `Home/RechargeConfirm` / `Home/PaymentCreateRequest`). L'appli vérifie d'abord
+que cette page répond ; sinon elle ouvre l'accueil du portail, où le menu « Recharger » reste accessible.
+
+**Fiabilité : moyenne à bonne** pour l'adresse, **non vérifiée en direct** (pas d'identifiants de test), et jamais testée avec un vrai paiement.
+Les cookies de session (dont `.ASPXAUTH`) sont ceux de la connexion faite par l'appli (même mécanisme que le QR) ; ils sont copiés dans le
+`CookieManager` de la WebView, puis effacés à la fermeture.

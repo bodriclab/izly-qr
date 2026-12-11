@@ -2,6 +2,7 @@ package fr.izly.qrhelper
 
 import android.util.Log
 import okhttp3.*
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -228,6 +229,55 @@ class IzlyClient(private val baseUrl: String = "https://mon-espace.izly.fr") {
         } catch (e: IOException) {
             throw IzlyException("Erreur réseau.")
         }
+    }
+
+    /**
+     * Logs in (or reuses a session made less than 5 min ago) and returns the cookies for the payment WebView plus the
+     * page to open: the portal's top-up page when it answers, else the home page (the user can click "Recharger").
+     * Wrong credentials → [IzlyAuthException].
+     */
+    @Synchronized
+    fun openPortalSession(username: String, pin: String): PortalSession {
+        val reused = hasFreshSession()
+        try {
+            if (!reused) loginForHistory(username, pin)
+            val known = try { probeRecharge() } catch (e: IzlyException) {
+                if (reused && e.message?.contains("expir", ignoreCase = true) == true) {
+                    loginForHistory(username, pin)
+                    probeRecharge()
+                } else throw e
+            }
+            val start = if (known) PortalPolicy.rechargeUrl(baseUrl) else PortalPolicy.homeUrl(baseUrl)
+            return PortalSession(start, PortalPolicy.homeUrl(baseUrl), portalCookies(), known)
+        } catch (e: IOException) {
+            throw IzlyException("Erreur réseau.")
+        }
+    }
+
+    /** True if /Home/Recharge answers 200 while logged in; false when unknown/failing; throws when the session is gone. */
+    private fun probeRecharge(): Boolean = try {
+        val r = exec(
+            http,
+            Request.Builder().url(PortalPolicy.rechargeUrl(baseUrl))
+                .header("User-Agent", ua)
+                .header("Referer", "$baseUrl/")
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .get().build()
+        )
+        if (r.finalUrl.contains("Logon", ignoreCase = true) || r.finalUrl.contains("SessionExpired", ignoreCase = true)) {
+            throw IzlyException("Session expirée.")
+        }
+        true
+    } catch (e: IzlyException) {
+        if (e.message?.contains("expir", ignoreCase = true) == true) throw e
+        false
+    }
+
+    internal fun portalCookies(): List<PortalCookie> {
+        val host = baseUrl.toHttpUrl().host
+        val now = System.currentTimeMillis()
+        return (cookieStore[host] ?: emptyList<Cookie>()).filter { it.value.isNotEmpty() && it.expiresAt > now }
+            .map { PortalCookie.from(it, now) }
     }
 
     private fun loginForHistory(username: String, pin: String) {

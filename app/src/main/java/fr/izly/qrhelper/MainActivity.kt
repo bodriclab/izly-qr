@@ -8,6 +8,16 @@ import android.graphics.BitmapFactory
 import android.os.Bundle
 import android.content.ActivityNotFoundException
 import android.provider.MediaStore
+import android.view.View
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebStorage
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.ui.viewinterop.AndroidView
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -238,6 +248,46 @@ private fun App(store: AccountStore, balanceStore: BalanceStore, qrStore: QrStor
             }
         }
     }
+    // ---- Recharger (v1.8): the portal's own top-up page in a WebView, logged in with the account's session ----
+    var rechargeFor by remember { mutableStateOf<Account?>(null) }
+    var rechargeUi by remember { mutableStateOf(RechargeUi()) }
+    fun openRecharge(a: Account) {
+        rechargeFor = a
+        if (balanceStore.isAuthBlocked(a.id)) { // never retry a refused code (lockout risk)
+            rechargeUi = RechargeUi(error = "Code refusé par Izly — corrige le compte (bouton Modifier) avant de recharger.")
+            return
+        }
+        rechargeUi = RechargeUi(loading = true)
+        scope.launch {
+            fun apply(u: (RechargeUi) -> RechargeUi) { if (rechargeFor?.id == a.id) rechargeUi = u(rechargeUi) }
+            try {
+                syncJobs[a.id]?.takeIf { it.isActive }?.join() // reuse the session of a running sync
+                val ps = withContext(Dispatchers.IO) { clientFor(a.id).openPortalSession(a.username, a.pin) }
+                if (rechargeFor?.id != a.id) return@launch // closed meanwhile
+                WebCookies.inject(ps.homeUrl, ps.cookies)
+                if (rechargeFor?.id != a.id) { WebCookies.wipe(); return@launch }
+                apply { it.copy(loading = false, session = ps) }
+            } catch (e: IzlyAuthException) {
+                balanceStore.setAuthBlocked(a.id, true); balanceErrors[a.id] = "code refusé — vérifie le compte"
+                apply { it.copy(loading = false, error = "Identifiant ou code secret refusé par Izly. Corrige le compte avant de recharger.") }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e
+            } catch (e: IzlyException) {
+                apply { it.copy(loading = false, error = "Connexion à Izly impossible : ${e.message ?: "erreur inconnue"}") }
+            } catch (e: Exception) {
+                apply { it.copy(loading = false, error = "Connexion à Izly impossible. Réessaie dans un instant.") }
+            }
+        }
+    }
+    fun closeRecharge() {
+        val a = rechargeFor ?: return
+        rechargeFor = null; rechargeUi = RechargeUi()
+        scope.launch {
+            WebCookies.wipe()            // no portal / bank cookie survives the payment screen
+            historyStore.remove(a.id)    // the history is stale after a top-up
+            sync(a, wantQr = false)      // refresh this account's balance (skipped if the code is flagged refused)
+        }
+    }
+
     // ---- History (v1.7): fetched only when the user opens it, never in background prefetch ----
     var historyFor by remember { mutableStateOf<Account?>(null) }
     var historyUi by remember { mutableStateOf(HistoryUi()) }
@@ -316,8 +366,13 @@ private fun App(store: AccountStore, balanceStore: BalanceStore, qrStore: QrStor
         }
     }
 
+    rechargeFor?.let { a ->
+        RechargeScreen(a, rechargeUi, onClose = { closeRecharge() }, onRetry = { openRecharge(a) })
+        return
+    }
     historyFor?.let { h ->
-        HistoryScreen(h, historyUi, now, onBack = { historyFor = null }, onRefresh = { if (!historyUi.loading) openHistory(h) })
+        HistoryScreen(h, historyUi, now, onBack = { historyFor = null }, onRefresh = { if (!historyUi.loading) openHistory(h) },
+            onRecharge = { historyFor = null; openRecharge(h) })
         return
     }
     when (val s = state) {
@@ -381,9 +436,18 @@ private fun App(store: AccountStore, balanceStore: BalanceStore, qrStore: QrStor
                         }
                         if ((state as? Loading)?.account?.id == a.id) CircularProgressIndicator(Modifier.size(24.dp))
                         else {
+                            IconButton(onClick = { openRecharge(a) }) { Icon(Icons.Default.CreditCard, "Recharger") }
                             IconButton(onClick = { openHistory(a) }) { Icon(Icons.Default.History, "Historique") }
-                            IconButton(onClick = { editing = a }) { Icon(Icons.Default.Edit, "Modifier") }
-                            IconButton(onClick = { deleting = a }) { Icon(Icons.Default.Delete, "Supprimer") }
+                            var cardMenu by remember { mutableStateOf(false) }
+                            Box {
+                                IconButton(onClick = { cardMenu = true }) { Icon(Icons.Default.MoreVert, "Plus d'actions") }
+                                DropdownMenu(expanded = cardMenu, onDismissRequest = { cardMenu = false }) {
+                                    DropdownMenuItem(text = { Text("Modifier") }, leadingIcon = { Icon(Icons.Default.Edit, null) },
+                                        onClick = { cardMenu = false; editing = a })
+                                    DropdownMenuItem(text = { Text("Supprimer") }, leadingIcon = { Icon(Icons.Default.Delete, null) },
+                                        onClick = { cardMenu = false; deleting = a })
+                                }
+                            }
                         }
                     }
                 }
@@ -458,14 +522,17 @@ private val GreenTopUp = Color(0xFF2E7D32)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun HistoryScreen(a: Account, ui: HistoryUi, now: Long, onBack: () -> Unit, onRefresh: () -> Unit) {
+private fun HistoryScreen(a: Account, ui: HistoryUi, now: Long, onBack: () -> Unit, onRefresh: () -> Unit, onRecharge: () -> Unit) {
     BackHandler(onBack = onBack)
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text("Historique · ${a.label}") },
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Retour", tint = Color.White) } },
-                actions = { IconButton(onClick = onRefresh, enabled = !ui.loading) { Icon(Icons.Default.Refresh, "Actualiser", tint = Color.White) } },
+                actions = {
+                    IconButton(onClick = onRecharge) { Icon(Icons.Default.CreditCard, "Recharger", tint = Color.White) }
+                    IconButton(onClick = onRefresh, enabled = !ui.loading) { Icon(Icons.Default.Refresh, "Actualiser", tint = Color.White) }
+                },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.primary,
                     titleContentColor = Color.White
@@ -523,6 +590,111 @@ private fun HistoryScreen(a: Account, ui: HistoryUi, now: Long, onBack: () -> Un
                         color = if (t.cents < 0) RedPay else GreenTopUp)
                 }
                 HorizontalDivider(color = Color.LightGray.copy(alpha = 0.5f))
+            }
+        }
+    }
+}
+
+private data class RechargeUi(val loading: Boolean = false, val error: String? = null, val session: PortalSession? = null)
+
+/** Releases everything the payment pages may have left behind (cookies are wiped by the caller). */
+private fun wipeWebView(w: WebView?) {
+    if (w == null) return
+    try {
+        w.stopLoading(); w.clearCache(true); w.clearHistory(); w.clearFormData()
+        WebStorage.getInstance().deleteAllData()
+        w.removeAllViews(); w.destroy()
+    } catch (_: Exception) {}
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RechargeScreen(a: Account, ui: RechargeUi, onClose: () -> Unit, onRetry: () -> Unit) {
+    val ctx = LocalContext.current
+    var web by remember { mutableStateOf<WebView?>(null) }
+    var progress by remember { mutableStateOf(0) }
+    BackHandler {
+        val w = web
+        if (w != null && w.canGoBack()) w.goBack() else onClose()
+    }
+    DisposableEffect(Unit) { onDispose { wipeWebView(web); web = null } }
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Recharger · ${a.label}") },
+                navigationIcon = { IconButton(onClick = onClose) { Icon(Icons.Default.Close, "Fermer", tint = Color.White) } },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    titleContentColor = Color.White
+                )
+            )
+        }
+    ) { pad ->
+        Column(Modifier.padding(pad).fillMaxSize()) {
+            val session = ui.session
+            when {
+                ui.loading -> Column(Modifier.fillMaxSize().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                    CircularProgressIndicator()
+                    Spacer(Modifier.height(16.dp))
+                    Text("Connexion à Izly…")
+                }
+                ui.error != null || session == null -> Column(Modifier.fillMaxSize().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                    Text(ui.error ?: "Connexion à Izly impossible.", color = MaterialTheme.colorScheme.error)
+                    Spacer(Modifier.height(16.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (ui.error?.startsWith("Code refusé") != true && ui.error?.startsWith("Identifiant") != true)
+                            Button(onClick = onRetry) { Text("Réessayer") }
+                        TextButton(onClick = onClose) { Text("Retour") }
+                    }
+                }
+                else -> {
+                    if (progress in 1..99) LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth())
+                    Text(
+                        "Paiement sur le site officiel d'Izly. L'appli ne lit et ne conserve aucune donnée bancaire.",
+                        style = MaterialTheme.typography.labelSmall, color = Color.Gray,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                    )
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { c ->
+                            WebView(c).apply {
+                                var fellBack = false
+                                importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                settings.allowFileAccess = false
+                                settings.allowContentAccess = false
+                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                settings.setSupportMultipleWindows(false) // pop-ups open in this same view
+                                settings.javaScriptCanOpenWindowsAutomatically = true
+                                android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(this, true) // 3-D Secure frames
+                                webChromeClient = object : WebChromeClient() {
+                                    override fun onProgressChanged(view: WebView?, newProgress: Int) { progress = newProgress }
+                                }
+                                webViewClient = object : WebViewClient() {
+                                    // https only; http, intent:, file:, javascript: … are refused. TLS errors keep the default (cancel).
+                                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                                        val u = request.url.toString()
+                                        if (PortalPolicy.isAllowed(u)) return false
+                                        if (!PortalPolicy.isIgnorable(u)) Toast.makeText(ctx, "Lien non sécurisé bloqué", Toast.LENGTH_SHORT).show()
+                                        return true
+                                    }
+                                    private fun fallback(view: WebView, request: WebResourceRequest) {
+                                        if (!fellBack && request.isForMainFrame && request.url.toString() == session.startUrl && session.startUrl != session.homeUrl) {
+                                            fellBack = true; view.loadUrl(session.homeUrl)
+                                        }
+                                    }
+                                    override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) = fallback(view, request)
+                                    override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
+                                        if (errorResponse.statusCode >= 400) fallback(view, request)
+                                    }
+                                }
+                                web = this
+                                loadUrl(session.startUrl)
+                            }
+                        }
+                    )
+                }
             }
         }
     }
